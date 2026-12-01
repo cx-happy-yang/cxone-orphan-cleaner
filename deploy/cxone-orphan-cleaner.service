@@ -1,0 +1,17 @@
+[Unit]
+Description=Delete CxOne projects whose GitHub repo no longer exists
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=cxcleaner
+WorkingDirectory=/opt/cxone-orphan-cleaner
+ExecStart=/opt/cxone-orphan-cleaner/cxone-orphan-cleaner --env-file /opt/cxone-orphan-cleaner/config.env
+# exit 3 = previous run still in progress; not a failure
+SuccessExitStatus=3
+TimeoutStartSec=50min
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/cxone-orphan-cleaner/data /opt/cxone-orphan-cleaner/logs
+PrivateTmp=true

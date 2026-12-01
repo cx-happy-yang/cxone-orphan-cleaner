@@ -1,0 +1,2 @@
+CheckmarxPythonSDK>=1.9.5
+httpx>=0.28.1
