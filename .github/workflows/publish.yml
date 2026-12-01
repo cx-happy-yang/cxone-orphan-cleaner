@@ -2,7 +2,7 @@ name: Publish
 
 # Builds the Linux binary on Ubuntu 22.04 (glibc 2.35, so it runs on Ubuntu 22.04+, RHEL 9+, Debian 12+)
 # and attaches it to a GitHub release. Same approach as cxclipy.
-#   git tag v1.0.0 && git push origin v1.0.0
+#   git tag v0.0.1 && git push origin v0.0.1
 
 on:
   push:
