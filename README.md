@@ -1,6 +1,6 @@
 # cxone-orphan-cleaner
 
-Automatically deletes Checkmarx One projects whose **GitHub repository no longer exists**.
+Automatically deletes Checkmarx One projects whose **GitHub or self-managed GitLab repository no longer exists**.
 Built on [CheckmarxPythonSDK](https://github.com/checkmarx-ts/checkmarx-python-sdk) and shipped as a single-file binary that is run hourly by a scheduler.
 
 > This is a customer-side workaround, not a CxOne product feature.
@@ -9,9 +9,9 @@ Built on [CheckmarxPythonSDK](https://github.com/checkmarx-ts/checkmarx-python-s
 
 Every run (idempotent, safe to repeat):
 
-1. List all CxOne projects via the SDK; keep those whose `repoUrl` is on `GITHUB_HOST`. Others (GitLab, CLI-created projects with no URL, ...) are skipped and logged at DEBUG.
+1. List all CxOne projects via the SDK; keep those whose `repoUrl` is on a configured SCM host (`GITHUB_HOST`, and the host of `GITLAB_URL`). Others (Bitbucket, CLI-created projects with no URL, ...) are skipped and logged at DEBUG. Each SCM is optional: configure GitHub, GitLab, or both.
 2. De-duplicate by repository (monorepo → one GitHub lookup, all its projects follow the same decision) and query GitHub concurrently. ~700 projects ≈ at most ~700 API calls/hour, far below GitHub's 5,000/h limit.
-3. A repo is **missing** only if *every* lookup returned 404: first by immutable GitHub repo ID when the project's `scmRepoId` is numeric, then by `owner/name`. (Projects created by the CxOne GitHub import store the repo *name* in `scmRepoId`, so only the name lookup applies; GitHub redirects renamed/transferred repos, so those still resolve as existing.) Archived repos count as existing. Any other answer (5xx, 403, network) is **unknown** and the project is left untouched.
+3. A repo is **missing** only if *every* lookup returned 404: first by immutable repo ID when the project's `scmRepoId` is numeric (CxOne's GitLab import stores the GitLab project ID there), then by path (`owner/name`, or `group/subgroup/project` for GitLab, any nesting depth). (Projects created by the CxOne GitHub import store the repo *name* in `scmRepoId`, so only the name lookup applies; GitHub redirects renamed/transferred repos, so those still resolve as existing.) Archived repos count as existing. **GitLab projects scheduled for deletion** (delayed deletion, `marked_for_deletion_at`) count as missing, since they are gone for users; if someone restores them, the flag clears automatically. Any other answer (5xx, 403, network) is **unknown** and the project is left untouched.
 4. Missing → **flagged**: first-seen time is stored in the state file and the CxOne project gets the tag `orphaned=<date>`.
 5. Still missing after `GRACE_DAYS` (default 14) → **deleted**.
 6. If the repo comes back (restored), the flag and tag are cleared automatically.
@@ -22,7 +22,7 @@ Every run (idempotent, safe to repeat):
 |---|---|
 | Dry-run by default | Nothing is tagged or deleted until you pass `--apply` or set `DRY_RUN=false`. Dry-run uses its own state file (`*.dryrun`), so going live starts a fresh grace period. |
 | Grace period | `GRACE_DAYS` (14). Also protects against accidental repo deletion + restore. |
-| Mass-orphan brake | If more than `MAX_ORPHAN_PERCENT` (10 %) of GitHub projects (and ≥ 5) look missing, the run **aborts with exit code 2 and changes nothing**. This is the typical symptom of a token that cannot see private repos (GitHub returns 404 for those). |
+| Mass-orphan brake | Per SCM: if more than `MAX_ORPHAN_PERCENT` (10 %) of that SCM's projects (and ≥ 5) look missing, the run **aborts with exit code 2 and changes nothing**. This is the typical symptom of a token that cannot see private repos (GitHub and GitLab return 404 for those). |
 | Delete cap | At most `MAX_DELETES_PER_RUN` (20) deletions per run. |
 | Opt-out | Add the tag `orphan-cleaner-ignore` (any value) to a CxOne project to exempt it. |
 | No overlapping runs | Lock file; a second run exits with code 3. A lock older than 55 min is treated as stale. |
@@ -34,6 +34,8 @@ Every run (idempotent, safe to repeat):
 
 **GitHub token** – must be able to *read every repo that has a CxOne project*, otherwise private repos look "deleted".
 Recommended: a GitHub App installation token or a fine-grained PAT owned by an org owner, with read-only *Metadata* on all repositories. Classic PAT with `repo` scope also works. For SSO orgs, authorize the token for SSO.
+
+**GitLab token** (self-managed) – `read_api` scope. GitLab also answers 404 for projects the token cannot see, so use an **administrator** token (or a group-owner token covering every imported group) or private projects will look "deleted". A private CA is supported with `GITLAB_CA_BUNDLE`. Set both `GITLAB_URL` and `GITLAB_TOKEN`.
 
 **CxOne credentials** – an API key or OAuth client whose role can read projects, update projects (tag), and delete projects, scoped to the relevant groups. Use a dedicated service account.
 
@@ -82,7 +84,9 @@ All settings are in [`config.env.example`](config.env.example). CxOne settings u
 | `DRY_RUN` | true | `false` (or `--apply`) to act |
 | `MAX_ORPHAN_PERCENT` | 10 | safety abort threshold |
 | `MAX_DELETES_PER_RUN` | 20 | deletion cap per run |
-| `WORKERS` | 8 | parallel GitHub lookups |
+| `GITLAB_URL` / `GITLAB_TOKEN` | – | enable GitLab self-managed support (both required) |
+| `GITLAB_CA_BUNDLE` / `GITLAB_SSL_VERIFY` | system CAs / true | private CA bundle path, or `false` to skip verification |
+| `WORKERS` | 8 | parallel SCM lookups |
 | `DELETE_WORKERS` | 5 | parallel CxOne deletions |
 | `STATE_FILE`, `LOG_FILE`, `AUDIT_FILE`, `LOCK_FILE` | `./data`, `./logs` | use absolute paths when scheduled |
 | `LOG_LEVEL` | INFO | DEBUG also logs every skipped/healthy repo |

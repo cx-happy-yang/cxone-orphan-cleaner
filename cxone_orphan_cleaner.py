@@ -30,7 +30,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 EXIT_OK, EXIT_ERROR, EXIT_ABORTED, EXIT_LOCKED = 0, 1, 2, 3
 ORPHAN_TAG = "orphaned"
@@ -70,9 +70,12 @@ def _env(name: str, default: str = "") -> str:
 
 @dataclass
 class Config:
-    github_token: str
+    github_token: str = ""
     github_api: str = "https://api.github.com"
     github_host: str = "github.com"
+    gitlab_url: str = ""
+    gitlab_token: str = ""
+    gitlab_verify: Any = True  # True | False | path to a CA bundle
     grace_days: int = 14
     dry_run: bool = True
     max_orphan_percent: float = 10.0
@@ -87,8 +90,11 @@ class Config:
 
     @classmethod
     def from_env(cls, apply: bool = False) -> "Config":
-        missing = [k for k in ("GITHUB_TOKEN", "CXONE_SERVER", "CXONE_TENANT_NAME", "CXONE_ACCESS_CONTROL_URL")
-                   if not _env(k)]
+        missing = [k for k in ("CXONE_SERVER", "CXONE_TENANT_NAME", "CXONE_ACCESS_CONTROL_URL") if not _env(k)]
+        if not _env("GITHUB_TOKEN") and not (_env("GITLAB_URL") and _env("GITLAB_TOKEN")):
+            missing.append("GITHUB_TOKEN and/or GITLAB_URL + GITLAB_TOKEN")
+        if bool(_env("GITLAB_URL")) != bool(_env("GITLAB_TOKEN")):
+            missing.append("both GITLAB_URL and GITLAB_TOKEN (only one is set)")
         if not (_env("CXONE_REFRESH_TOKEN") or (_env("CXONE_CLIENT_ID") and _env("CXONE_CLIENT_SECRET"))):
             missing.append("CXONE_REFRESH_TOKEN (or CXONE_GRANT_TYPE=client_credentials + CXONE_CLIENT_ID/SECRET)")
         if missing:
@@ -97,6 +103,10 @@ class Config:
             github_token=_env("GITHUB_TOKEN"),
             github_api=_env("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
             github_host=_env("GITHUB_HOST", "github.com").lower(),
+            gitlab_url=_env("GITLAB_URL").rstrip("/"),
+            gitlab_token=_env("GITLAB_TOKEN"),
+            gitlab_verify=(False if _env("GITLAB_SSL_VERIFY", "true").lower() == "false"
+                           else (_env("GITLAB_CA_BUNDLE") or True)),
             grace_days=int(_env("GRACE_DAYS", "14")),
             dry_run=not apply and _env("DRY_RUN", "true").lower() != "false",
             max_orphan_percent=float(_env("MAX_ORPHAN_PERCENT", "10")),
@@ -211,7 +221,7 @@ class RunLock:
             pass
 
 
-# ---------------------------------------------------------------- GitHub
+# ---------------------------------------------------------------- SCM providers (GitHub, GitLab self-hosted)
 
 class RepoStatus(Enum):
     EXISTS = "exists"
@@ -221,28 +231,33 @@ class RepoStatus(Enum):
 
 @dataclass
 class RepoRef:
-    owner: str
-    name: str
-    repo_id: str = ""  # numeric, immutable GitHub id when known
+    provider: str      # "github" | "gitlab"
+    path: str          # "owner/name" (GitHub) or "group/subgroup/name" (GitLab)
+    repo_id: str = ""  # numeric, immutable SCM id when CxOne knows it
 
     @property
     def key(self) -> str:
-        return f"{self.owner}/{self.name}".lower()
+        return f"{self.provider}:{self.path.lower()}"
 
 
-def parse_github_url(raw: str, host: str = "github.com") -> tuple[str, str]:
-    """Return (owner, repo) from https, ssh:// or scp-style URLs; raise ValueError otherwise."""
+def _split_url(raw: str) -> tuple[str, str]:
+    """Return (lower-case host without 'www.', path) for https, ssh:// and scp-style git URLs."""
     raw = (raw or "").strip()
     if not raw:
         raise ValueError("empty repoUrl")
-    if "://" not in raw and "@" in raw and ":" in raw:  # git@github.com:owner/repo.git
-        h, _, path = raw.split("@", 1)[1].partition(":")
+    if "://" not in raw and "@" in raw and ":" in raw:  # git@host:owner/repo.git
+        host, _, path = raw.split("@", 1)[1].partition(":")
     else:
         u = urlparse(raw)
         if not u.hostname:
             raise ValueError(f"unparsable repoUrl {raw!r}")
-        h, path = u.hostname, u.path
-    h = h.lower().removeprefix("www.")
+        host, path = u.hostname, u.path
+    return host.lower().removeprefix("www."), path
+
+
+def parse_github_url(raw: str, host: str = "github.com") -> tuple[str, str]:
+    """Return (owner, repo); raise ValueError if the URL is not on `host`."""
+    h, path = _split_url(raw)
     if h != host.lower():
         raise ValueError(f"host {h!r} is not {host!r}")
     parts = [p for p in path.strip("/").split("/") if p]
@@ -251,24 +266,35 @@ def parse_github_url(raw: str, host: str = "github.com") -> tuple[str, str]:
     return parts[0], parts[1].removesuffix(".git")
 
 
-class GitHubError(RuntimeError):
+def parse_gitlab_url(raw: str, host: str, base_path: str = "") -> str:
+    """Return 'group/subgroup/project' (any nesting depth); raise ValueError if not on `host`."""
+    h, path = _split_url(raw)
+    if h != host.lower():
+        raise ValueError(f"host {h!r} is not {host!r}")
+    path = path.strip("/")
+    if base_path and path.startswith(base_path.strip("/") + "/"):  # GitLab served under a sub-path
+        path = path[len(base_path.strip("/")) + 1:]
+    path = path.split("/-/")[0].removesuffix("/-")  # drop /-/tree/main etc.
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        raise ValueError(f"cannot find group/project in {raw!r}")
+    parts[-1] = parts[-1].removesuffix(".git")
+    return "/".join(parts)
+
+
+class ScmError(RuntimeError):
     pass
 
 
-class GitHubAuthError(GitHubError):
-    pass
+GitHubError = GitHubAuthError = ScmError  # backwards-compatible names
 
 
-class GitHubClient:
-    def __init__(self, cfg: Config, transport: Optional[httpx.BaseTransport] = None,
-                 sleep: Callable[[float], None] = time.sleep):
-        self.sleep = sleep
-        self.http = httpx.Client(
-            base_url=cfg.github_api, timeout=30, transport=transport, follow_redirects=True,
-            headers={"Authorization": f"Bearer {cfg.github_token}",
-                     "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28",
-                     "User-Agent": f"cxone-orphan-cleaner/{__version__}"})
+class _ScmClient:
+    """Shared HTTP behaviour: retries on 5xx/network errors and waits out rate limits."""
+    name = "scm"
+
+    def __init__(self, http: httpx.Client, sleep: Callable[[float], None]):
+        self.http, self.sleep = http, sleep
 
     def _get(self, path: str) -> httpx.Response:
         last: Any = None
@@ -280,59 +306,134 @@ class GitHubClient:
                 self.sleep(2 ** attempt * 2)
                 continue
             if r.status_code in (403, 429):
-                wait = 0.0
-                if r.headers.get("Retry-After", "").isdigit():
-                    wait = float(r.headers["Retry-After"])
-                elif r.headers.get("X-RateLimit-Remaining") == "0":
-                    wait = max(0.0, float(r.headers.get("X-RateLimit-Reset", 0)) - time.time()) + 1
+                h, wait = r.headers, 0.0
+                if h.get("Retry-After", "").isdigit():
+                    wait = float(h["Retry-After"])
+                else:
+                    for pre in ("X-RateLimit", "RateLimit"):  # GitHub / GitLab header spellings
+                        if h.get(f"{pre}-Remaining") == "0" and h.get(f"{pre}-Reset", "").isdigit():
+                            wait = max(0.0, float(h[f"{pre}-Reset"]) - time.time()) + 1
+                            break
                 if 0 < wait <= 120:
-                    log.warning(kv("GitHub rate limited, waiting", path=path, wait_seconds=int(wait)))
+                    log.warning(kv(f"{self.name} rate limited, waiting", path=path, wait_seconds=int(wait)))
                     self.sleep(wait)
                     continue
                 if wait > 120:
-                    raise GitHubError(f"GitHub rate limit exhausted, resets in {int(wait)}s")
+                    raise ScmError(f"{self.name} rate limit exhausted, resets in {int(wait)}s")
             if r.status_code >= 500:
                 last = f"HTTP {r.status_code}"
                 self.sleep(2 ** attempt * 2)
                 continue
             return r
-        raise GitHubError(f"GET {path} failed after retries: {last}")
+        raise ScmError(f"GET {path} failed after retries: {last}")
 
-    def preflight(self) -> None:
-        r = self._get("/rate_limit")
-        if r.status_code == 401:
-            raise GitHubAuthError("GitHub rejected the token (HTTP 401)")
-        if r.status_code != 200:
-            raise GitHubError(f"GitHub preflight HTTP {r.status_code}: {r.text[:200]}")
-        core = r.json().get("resources", {}).get("core", {})
-        log.info(kv("GitHub token OK", rate_limit=core.get("limit"), remaining=core.get("remaining")))
-
-    def check(self, ref: RepoRef) -> tuple[RepoStatus, str]:
-        """Conservative: MISSING only if every lookup (by id, then by name) returned 404."""
-        lookups = []
-        if ref.repo_id:
-            lookups.append((f"/repositories/{ref.repo_id}", f"id {ref.repo_id}"))
-        lookups.append((f"/repos/{quote(ref.owner)}/{quote(ref.name)}", f"name {ref.owner}/{ref.name}"))
+    def _lookup(self, ref: RepoRef, lookups: list[tuple[str, str]],
+                on_found: Callable[[dict, str], tuple[RepoStatus, str]]) -> tuple[RepoStatus, str]:
+        """Conservative: MISSING only if every lookup (by id, then by path) returned 404."""
         not_found = []
         for path, how in lookups:
             try:
                 r = self._get(path)
-            except GitHubError as e:
+            except ScmError as e:
                 return RepoStatus.UNKNOWN, f"{how}: {e}"
             if r.status_code == 200:
-                body = r.json()
-                full = body.get("full_name", "")
-                detail = f"found via {how} as {full}"
-                if full and full.lower() != f"{ref.owner}/{ref.name}".lower():
-                    detail += " (renamed/transferred)"
-                if body.get("archived"):
-                    detail += " (archived)"
-                return RepoStatus.EXISTS, detail
+                return on_found(r.json(), how)
             if r.status_code == 404:
                 not_found.append(how)
                 continue
             return RepoStatus.UNKNOWN, f"{how}: HTTP {r.status_code}: {r.text[:150]}"
         return RepoStatus.MISSING, "HTTP 404 for " + " and ".join(not_found)
+
+
+class GitHubClient(_ScmClient):
+    name = "github"
+
+    def __init__(self, cfg: Config, transport: Optional[httpx.BaseTransport] = None,
+                 sleep: Callable[[float], None] = time.sleep):
+        super().__init__(httpx.Client(
+            base_url=cfg.github_api, timeout=30, transport=transport, follow_redirects=True,
+            headers={"Authorization": f"Bearer {cfg.github_token}",
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "User-Agent": f"cxone-orphan-cleaner/{__version__}"}), sleep)
+        self.host = cfg.github_host
+
+    def parse(self, raw: str) -> str:
+        owner, name = parse_github_url(raw, self.host)
+        return f"{owner}/{name}"
+
+    def preflight(self) -> None:
+        r = self._get("/rate_limit")
+        if r.status_code == 401:
+            raise ScmError("GitHub rejected the token (HTTP 401)")
+        if r.status_code != 200:
+            raise ScmError(f"GitHub preflight HTTP {r.status_code}: {r.text[:200]}")
+        core = r.json().get("resources", {}).get("core", {})
+        log.info(kv("GitHub token OK", rate_limit=core.get("limit"), remaining=core.get("remaining")))
+
+    def check(self, ref: RepoRef) -> tuple[RepoStatus, str]:
+        owner, _, name = ref.path.partition("/")
+        lookups = []
+        if ref.repo_id:
+            lookups.append((f"/repositories/{ref.repo_id}", f"id {ref.repo_id}"))
+        lookups.append((f"/repos/{quote(owner)}/{quote(name)}", f"name {ref.path}"))
+
+        def found(body: dict, how: str) -> tuple[RepoStatus, str]:
+            full = body.get("full_name", "")
+            detail = f"found via {how} as {full}"
+            if full and full.lower() != ref.path.lower():
+                detail += " (renamed/transferred)"
+            if body.get("archived"):
+                detail += " (archived)"
+            return RepoStatus.EXISTS, detail
+
+        return self._lookup(ref, lookups, found)
+
+
+class GitLabClient(_ScmClient):
+    name = "gitlab"
+
+    def __init__(self, cfg: Config, transport: Optional[httpx.BaseTransport] = None,
+                 sleep: Callable[[float], None] = time.sleep):
+        base = cfg.gitlab_url.rstrip("/")
+        u = urlparse(base)
+        super().__init__(httpx.Client(
+            base_url=base + "/api/v4", timeout=30, transport=transport, follow_redirects=True,
+            verify=cfg.gitlab_verify,
+            headers={"PRIVATE-TOKEN": cfg.gitlab_token,
+                     "User-Agent": f"cxone-orphan-cleaner/{__version__}"}), sleep)
+        self.host, self.base_path = (u.hostname or "").lower(), u.path.strip("/")
+
+    def parse(self, raw: str) -> str:
+        return parse_gitlab_url(raw, self.host, self.base_path)
+
+    def preflight(self) -> None:
+        r = self._get("/version")
+        if r.status_code == 401:
+            raise ScmError("GitLab rejected the token (HTTP 401)")
+        if r.status_code != 200:
+            raise ScmError(f"GitLab preflight HTTP {r.status_code}: {r.text[:200]}")
+        log.info(kv("GitLab token OK", url=self.host, version=r.json().get("version")))
+
+    def check(self, ref: RepoRef) -> tuple[RepoStatus, str]:
+        lookups = []
+        if ref.repo_id:
+            lookups.append((f"/projects/{ref.repo_id}", f"id {ref.repo_id}"))
+        lookups.append((f"/projects/{quote(ref.path, safe='')}", f"path {ref.path}"))
+
+        def found(body: dict, how: str) -> tuple[RepoStatus, str]:
+            full = body.get("path_with_namespace", "")
+            pending = body.get("marked_for_deletion_at") or body.get("marked_for_deletion_on")
+            if pending:  # GitLab delayed deletion: project is gone for users and can still be restored
+                return RepoStatus.MISSING, f"scheduled for deletion on {pending} (found via {how} as {full})"
+            detail = f"found via {how} as {full}"
+            if full and full.lower() != ref.path.lower():
+                detail += " (renamed/moved)"
+            if body.get("archived"):
+                detail += " (archived)"
+            return RepoStatus.EXISTS, detail
+
+        return self._lookup(ref, lookups, found)
 
 
 # ---------------------------------------------------------------- reconciliation
@@ -376,7 +477,7 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
-def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
+def reconcile(cfg: Config, projects_api: Any, scms: Any, run_id: str,
               stop: Optional[threading.Event] = None) -> int:
     """projects_api needs: get_all_projects, get_a_project_by_id,
     update_specific_project_fields, delete_a_project (CheckmarxPythonSDK ProjectsAPI)."""
@@ -389,7 +490,10 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
         log.warning("DRY RUN: no tags or deletions will be performed (set DRY_RUN=false or pass --apply)")
     audit = Audit(cfg.audit_file, run_id, cfg.dry_run)
 
-    github.preflight()
+    providers = list(scms) if isinstance(scms, (list, tuple)) else [scms]
+    by_name = {c.name: c for c in providers}
+    for prov in providers:
+        prov.preflight()
     state = load_state(cfg.state_file)
     projects = projects_api.get_all_projects()
     s = Summary(total=len(projects))
@@ -402,14 +506,19 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
             s.ignored += 1
             log.info(kv("skip: project has ignore tag", project=p.name, id=p.id))
             continue
-        try:
-            owner, name = parse_github_url(p.repo_url, cfg.github_host)
-        except ValueError as e:
+        ref = None
+        reasons = []
+        for prov in providers:
+            try:
+                ref = RepoRef(prov.name, prov.parse(p.repo_url))
+                break
+            except ValueError as e:
+                reasons.append(f"{prov.name}: {e}")
+        if ref is None:
             s.not_github += 1
-            log.debug(kv("skip: not a GitHub-backed project", project=p.name, id=p.id, reason=e))
+            log.debug(kv("skip: not hosted on a configured SCM", project=p.name, id=p.id, reason="; ".join(reasons)))
             continue
-        ref = RepoRef(owner, name)
-        scm_id = str(p.scm_repo_id or p.repo_id or "").strip()
+        scm_id = str(p.scm_repo_id or "").strip()
         if scm_id.isdigit():
             ref.repo_id = scm_id
         entry = targets.setdefault(ref.key, (ref, []))
@@ -417,12 +526,12 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
             entry[0].repo_id = ref.repo_id
         entry[1].append(p)
     s.repos = len(targets)
-    log.info(kv("repositories to check", repos=s.repos, skipped_not_github=s.not_github, skipped_ignored=s.ignored))
+    log.info(kv("repositories to check", repos=s.repos, skipped_other_host=s.not_github, skipped_ignored=s.ignored))
 
     def check(key: str):
         if stop.is_set():
             return key, None
-        res = github.check(targets[key][0])
+        res = by_name[targets[key][0].provider].check(targets[key][0])
         log.log(logging.DEBUG if res[0] is RepoStatus.EXISTS else logging.INFO,
                 kv("repo checked", repo=key, status=res[0].value, detail=res[1]))
         return key, res
@@ -434,15 +543,17 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
         return EXIT_ERROR
 
     # safety brake: mass-orphaning almost always means a bad token / missing permissions
-    gh_projects = sum(len(v[1]) for v in targets.values())
-    missing_projects = sum(len(targets[k][1]) for k, r in results.items() if r[0] is RepoStatus.MISSING)
-    if gh_projects and missing_projects >= 5:
-        pct = missing_projects / gh_projects * 100
-        if pct > cfg.max_orphan_percent:
-            log.error(kv("SAFETY ABORT: too many projects look orphaned (likely a token/permission problem). "
-                         "No changes made.", missing_projects=missing_projects, github_projects=gh_projects,
-                         percent=f"{pct:.1f}", limit_percent=cfg.max_orphan_percent))
-            return EXIT_ABORTED
+    for prov in providers:
+        keys_p = [k for k in targets if targets[k][0].provider == prov.name]
+        n_projects = sum(len(targets[k][1]) for k in keys_p)
+        missing_projects = sum(len(targets[k][1]) for k in keys_p if results[k][0] is RepoStatus.MISSING)
+        if n_projects and missing_projects >= 5:
+            pct = missing_projects / n_projects * 100
+            if pct > cfg.max_orphan_percent:
+                log.error(kv("SAFETY ABORT: too many projects look orphaned (likely a token/permission problem). "
+                             "No changes made.", scm=prov.name, missing_projects=missing_projects,
+                             scm_projects=n_projects, percent=f"{pct:.1f}", limit_percent=cfg.max_orphan_percent))
+                return EXIT_ABORTED
 
     now = datetime.now(timezone.utc)
     grace = timedelta(days=cfg.grace_days)
@@ -546,7 +657,7 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
     save_state(cfg.state_file, state)
 
     log.info(kv("run finished", run_id=run_id, duration_s=f"{time.time() - started:.1f}",
-                projects_total=s.total, skipped_not_github=s.not_github, skipped_ignored=s.ignored,
+                projects_total=s.total, skipped_other_host=s.not_github, skipped_ignored=s.ignored,
                 repos_checked=s.repos, exists=s.exists, missing=s.missing, unknown=s.unknown,
                 newly_flagged=s.newly_flagged, in_grace=s.in_grace, recovered=s.recovered, deleted=s.deleted,
                 would_delete=s.would_delete, delete_failed=s.delete_failed,
@@ -588,7 +699,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         # imported late so --version/--help work without SDK config and so the
         # SDK reads the env vars loaded from --env-file
         from CheckmarxPythonSDK.CxOne.projectsAPI import ProjectsAPI
-        return reconcile(cfg, ProjectsAPI(), GitHubClient(cfg), run_id, stop)
+        scms: list = []
+        if cfg.github_token:
+            scms.append(GitHubClient(cfg))
+        if cfg.gitlab_url:
+            scms.append(GitLabClient(cfg))
+        return reconcile(cfg, ProjectsAPI(), scms, run_id, stop)
     except Exception as e:  # noqa: BLE001
         log.error(kv("run failed", run_id=run_id, err=repr(e)), exc_info=True)
         return EXIT_ERROR
