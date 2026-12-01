@@ -30,7 +30,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 
 EXIT_OK, EXIT_ERROR, EXIT_ABORTED, EXIT_LOCKED = 0, 1, 2, 3
 ORPHAN_TAG = "orphaned"
@@ -78,6 +78,7 @@ class Config:
     max_orphan_percent: float = 10.0
     max_deletes_per_run: int = 20
     workers: int = 8
+    delete_workers: int = 5
     state_file: str = "./data/state.json"
     log_file: str = "./logs/cleaner.log"
     audit_file: str = "./logs/audit.jsonl"
@@ -101,6 +102,7 @@ class Config:
             max_orphan_percent=float(_env("MAX_ORPHAN_PERCENT", "10")),
             max_deletes_per_run=int(_env("MAX_DELETES_PER_RUN", "20")),
             workers=int(_env("WORKERS", "8")),
+            delete_workers=int(_env("DELETE_WORKERS", "5")),
             state_file=_env("STATE_FILE", "./data/state.json"),
             log_file=_env("LOG_FILE", "./logs/cleaner.log"),
             audit_file=_env("AUDIT_FILE", "./logs/audit.jsonl"),
@@ -445,6 +447,7 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
     now = datetime.now(timezone.utc)
     grace = timedelta(days=cfg.grace_days)
     deletes = 0
+    to_delete: list = []  # (project, repo key, missing_for, first_missing) - deleted concurrently below
     for key in sorted(targets):
         status, detail = results[key]
         for p in targets[key][1]:
@@ -509,19 +512,31 @@ def reconcile(cfg: Config, projects_api: Any, github: GitHubClient, run_id: str,
                                    missing_for=str(age).split(".")[0]))
                     audit.record("would_delete", p.id, p.name, key, "grace period elapsed")
                     continue
-                try:
-                    if not projects_api.delete_a_project(p.id):
-                        raise RuntimeError("API did not return 204 No Content")
-                except Exception as e:  # noqa: BLE001
-                    s.delete_failed += 1
-                    log.error(kv("DELETE FAILED", project=p.name, id=p.id, repo=key, err=e))
-                    audit.record("delete_failed", p.id, p.name, key, str(e))
-                    continue
                 deletes += 1
+                to_delete.append((p, key, str(age).split(".")[0], entry["first_missing"]))
+
+    def delete_one(item):
+        p = item[0]
+        try:
+            if not projects_api.delete_a_project(p.id):
+                raise RuntimeError("API did not return 204 No Content")
+            return item, None
+        except Exception as e:  # noqa: BLE001
+            return item, e
+
+    if to_delete:
+        log.info(kv("deleting projects", count=len(to_delete), workers=cfg.delete_workers))
+        with ThreadPoolExecutor(max_workers=cfg.delete_workers) as pool:
+            outcomes = list(pool.map(delete_one, to_delete))
+        for (p, key, missing_for, first_missing), err in outcomes:
+            if err is not None:
+                s.delete_failed += 1
+                log.error(kv("DELETE FAILED", project=p.name, id=p.id, repo=key, err=err))
+                audit.record("delete_failed", p.id, p.name, key, str(err))
+            else:
                 s.deleted += 1
-                log.warning(kv("DELETED project", project=p.name, id=p.id, repo=key,
-                               missing_for=str(age).split(".")[0]))
-                audit.record("deleted", p.id, p.name, key, f"repo missing since {entry['first_missing']}")
+                log.warning(kv("DELETED project", project=p.name, id=p.id, repo=key, missing_for=missing_for))
+                audit.record("deleted", p.id, p.name, key, f"repo missing since {first_missing}")
                 del state[p.id]
 
     live_ids = {p.id for p in projects}

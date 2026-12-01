@@ -83,6 +83,7 @@ All settings are in [`config.env.example`](config.env.example). CxOne settings u
 | `MAX_ORPHAN_PERCENT` | 10 | safety abort threshold |
 | `MAX_DELETES_PER_RUN` | 20 | deletion cap per run |
 | `WORKERS` | 8 | parallel GitHub lookups |
+| `DELETE_WORKERS` | 5 | parallel CxOne deletions |
 | `STATE_FILE`, `LOG_FILE`, `AUDIT_FILE`, `LOCK_FILE` | `./data`, `./logs` | use absolute paths when scheduled |
 | `LOG_LEVEL` | INFO | DEBUG also logs every skipped/healthy repo |
 

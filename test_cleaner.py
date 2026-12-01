@@ -144,3 +144,14 @@ def test_lock_blocks_second_run(tmp_path):
             c.RunLock(path).__enter__()
     with c.RunLock(path):  # released
         pass
+
+
+def test_concurrent_delete_reports_failures_and_keeps_state(cfg):
+    projects = [proj(f"x{i}", f"https://github.com/acme/gone{i}") for i in range(4)]
+    c.save_state(cfg.state_file, {p.id: aged_state(p.id, 20)[p.id] for p in projects})
+    cx = FakeCx(projects)
+    orig = cx.delete_a_project
+    cx.delete_a_project = lambda pid: (_ for _ in ()).throw(RuntimeError("boom")) if pid == "x2" else orig(pid)
+    assert c.reconcile(cfg, cx, make_gh(cfg, {"/rate_limit": ROUTES["/rate_limit"]}), "t") == c.EXIT_ERROR
+    assert sorted(cx.deleted) == ["x0", "x1", "x3"]
+    assert set(c.load_state(cfg.state_file)) == {"x2"}  # failed one retried next run
