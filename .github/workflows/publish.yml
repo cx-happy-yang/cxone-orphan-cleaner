@@ -1,0 +1,81 @@
+name: Publish
+
+# Builds the Linux binary on Ubuntu 22.04 (glibc 2.35, so it runs on Ubuntu 22.04+, RHEL 9+, Debian 12+)
+# and attaches it to a GitHub release. Same approach as cxclipy.
+#   git tag v1.0.0 && git push origin v1.0.0
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:   # manual build for testing: produces the binary as a workflow artifact, no release
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    container:
+      image: ubuntu:22.04
+
+    steps:
+      - name: apt-get
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install wget -y
+          mkdir -p -m 755 /etc/apt/keyrings
+          out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg
+          cat $out | tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
+          chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+          apt update
+          apt-get install -y unzip curl git autoconf build-essential ca-certificates tzdata binutils gh
+      - name: check glibc version
+        run: ldd --version
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m venv myenv
+          source myenv/bin/activate
+          python -m pip install --upgrade pip --no-cache-dir
+          pip install -r requirements-dev.txt --no-cache-dir
+          pip list
+      - name: Run tests
+        shell: bash
+        run: |
+          source myenv/bin/activate
+          python -m pytest -q
+      - name: Build cxone-orphan-cleaner binary
+        shell: bash
+        run: |
+          source myenv/bin/activate
+          CERT_PATH=$(python -c "import certifi; print(certifi.where())")
+          pyinstaller --clean --noconfirm --onefile --distpath dist/ --workpath /tmp \
+            --name cxone-orphan-cleaner \
+            --collect-submodules CheckmarxPythonSDK \
+            --add-data "$CERT_PATH:certifi" \
+            cxone_orphan_cleaner.py
+          ./dist/cxone-orphan-cleaner --version
+          ldd ./dist/cxone-orphan-cleaner || true
+          cd dist && sha256sum cxone-orphan-cleaner > cxone-orphan-cleaner.sha256
+      - name: Upload build artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxone-orphan-cleaner-linux-x86_64
+          path: dist/*
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          gh release create "${{ github.ref_name }}" dist/* --generate-notes --title "Version ${{ github.ref_name }}"

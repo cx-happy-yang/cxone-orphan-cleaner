@@ -50,6 +50,16 @@ cd cxone-orphan-cleaner
 Windows: `py -m venv .venv`, `.venv\Scripts\pip install -r requirements-dev.txt`, then
 `.venv\Scripts\pyinstaller --onefile --name cxone-orphan-cleaner --collect-submodules CheckmarxPythonSDK cxone_orphan_cleaner.py`.
 
+### Linux binary via GitHub Actions (recommended for servers)
+
+`.github/workflows/publish.yml` builds on `ubuntu:22.04` (old glibc ⇒ portable across current Linux distros), runs the tests, builds with PyInstaller and publishes the binary plus a `.sha256` to a GitHub release:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0     # creates release "Version v1.0.0" with the binary attached
+```
+
+Run the workflow manually (Actions → Publish → *Run workflow*) to get the binary as a downloadable build artifact without cutting a release. Download on the server with `gh release download v1.0.0 -R cx-happy-yang/cxone-orphan-cleaner` and verify with `sha256sum -c cxone-orphan-cleaner.sha256`.
+
 Without a binary you can also run `python cxone_orphan_cleaner.py` after `pip install -r requirements.txt`.
 
 ## Configure
