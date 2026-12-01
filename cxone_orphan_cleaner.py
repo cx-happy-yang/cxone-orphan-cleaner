@@ -30,7 +30,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-__version__ = "1.0.0"
+__version__ = "0.0.1"
 
 EXIT_OK, EXIT_ERROR, EXIT_ABORTED, EXIT_LOCKED = 0, 1, 2, 3
 ORPHAN_TAG = "orphaned"
