@@ -99,6 +99,18 @@ def test_no_grace_period_deletes_immediately_without_tagging(cfg):
     assert c.load_state(cfg.state_file) == {}
 
 
+def test_flagged_log_wording_follows_grace(cfg, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        c.reconcile(cfg, FakeCx(PROJECTS), make_gh(cfg, ROUTES), "t")
+        assert "FLAGGED: repo not found, starting grace period" in caplog.text
+        caplog.clear()
+        c.save_state(cfg.state_file, {})
+        cfg.grace_days = 0
+        c.reconcile(cfg, FakeCx(PROJECTS), make_gh(cfg, ROUTES), "t")
+        assert "FLAGGED: repo not found, no grace period, deleting" in caplog.text
+
+
 def test_default_grace_is_zero():
     assert c.Config().grace_days == 0
 

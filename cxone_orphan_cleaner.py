@@ -30,7 +30,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 
 EXIT_OK, EXIT_ERROR, EXIT_ABORTED, EXIT_LOCKED = 0, 1, 2, 3
 ORPHAN_TAG = "orphaned"
@@ -585,7 +585,8 @@ def reconcile(cfg: Config, projects_api: Any, scms: Any, run_id: str,
                 if entry is None:
                     entry = state[p.id] = {"first_missing": _iso(now), "tagged": False}
                     s.newly_flagged += 1
-                    log.warning(kv("FLAGGED: repo not found, starting grace period", project=p.name, id=p.id,
+                    what = "starting grace period" if cfg.grace_days > 0 else "no grace period, deleting"
+                    log.warning(kv(f"FLAGGED: repo not found, {what}", project=p.name, id=p.id,
                                    repo=key, grace_days=cfg.grace_days, detail=detail))
                     audit.record("flagged", p.id, p.name, key, detail)
                     if tagging:
