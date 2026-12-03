@@ -10,9 +10,8 @@ It is a single Linux binary that you run hourly with a scheduler.
 
 Each run checks every CxOne project that was imported from your GitHub / GitLab and asks the SCM whether the repo still exists.
 
-1. A repo that is gone (the SCM answers "not found") is **flagged**: the project gets the tag `orphaned=<date>`.
-2. If it is still gone after `GRACE_DAYS` (default 14), the CxOne project is **deleted**.
-3. If the repo comes back, the flag and tag are cleared automatically.
+1. A repo that is gone (the SCM answers "not found") means its CxOne project is **deleted** on that run. If the repo is restored later, your normal CxOne repo monitoring imports it again as a new project.
+2. Optional: set `GRACE_DAYS` (default 0) to wait first. The project is then tagged `orphaned=<date>` and deleted only after it has stayed missing that long. If the repo comes back during the wait, the tag is cleared and the project is kept.
 4. Any other answer (timeout, 5xx, 403) is treated as unknown and the project is left alone. Archived repos count as existing; GitLab projects scheduled for deletion count as gone.
 
 Safeguards:
@@ -20,7 +19,7 @@ Safeguards:
 | Safeguard | Detail |
 |---|---|
 | Dry run by default | Nothing is tagged or deleted until you set `DRY_RUN=false` (or pass `--apply`). |
-| Grace period | `GRACE_DAYS` (14) protects against accidental deletes and restores. |
+| Optional grace period | `GRACE_DAYS` (default 0 = delete immediately) if you want a delay against accidental repo deletes. |
 | Mass-orphan brake | If more than `MAX_ORPHAN_PERCENT` (10 %, and at least 5) of one SCM's projects look gone, the run **aborts and changes nothing**. This is the typical symptom of a token that cannot see private repos. |
 | Delete cap | At most `MAX_DELETES_PER_RUN` (20) deletions per run. |
 | Opt out | Tag a CxOne project `orphan-cleaner-ignore` to exempt it. |
@@ -72,7 +71,7 @@ Fill in the CxOne section and the GitHub and/or GitLab section. Leave `DRY_RUN=t
 | `GITHUB_TOKEN` | – | enables GitHub. For GitHub Enterprise Server also set `GITHUB_API_URL` and `GITHUB_HOST` |
 | `GITLAB_URL`, `GITLAB_TOKEN` | – | enable GitLab (both required). `GITLAB_CA_BUNDLE=/path/ca.pem` for a private CA |
 | `DRY_RUN` | true | set `false` to tag and delete |
-| `GRACE_DAYS` | 14 | days a repo must stay missing before deletion |
+| `GRACE_DAYS` | 0 | days a repo must stay missing before deletion (0 = delete on the first run that sees it gone) |
 | `MAX_ORPHAN_PERCENT` | 10 | safety abort threshold |
 | `MAX_DELETES_PER_RUN` | 20 | deletion cap per run |
 | `LOG_LEVEL` | INFO | DEBUG also logs every healthy or skipped repo |
@@ -84,10 +83,10 @@ The file also sets the log, audit and state paths under `/opt/cxone-orphan-clean
 ```bash
 cd /opt/cxone-orphan-cleaner
 ./cxone-orphan-cleaner --env-file config.env
-grep -E 'FLAGGED|SAFETY ABORT|unknown|run finished' logs/cleaner.log
+grep -E 'FLAGGED|would DELETE|SAFETY ABORT|unknown|run finished' logs/cleaner.log
 ```
 
-Check that every `FLAGGED` line is a repo that really was deleted, and that `unknown=0`. If you see `SAFETY ABORT`, the token probably cannot see all repos: fix the token permissions first.
+Check that every `FLAGGED` / `would DELETE` line is a repo that really was deleted, and that `unknown=0`. If you see `SAFETY ABORT`, the token probably cannot see all repos: fix the token permissions first.
 
 ## 4. Schedule it hourly
 
@@ -116,7 +115,7 @@ Leave it running in dry-run for a day or two.
 
 ## 5. Go live
 
-Set `DRY_RUN=false` in `config.env`. From the next run, missing repos are tagged `orphaned=<date>`; projects are deleted only after the grace period. Going live starts a fresh grace period (dry run keeps separate state).
+Set `DRY_RUN=false` in `config.env`. From the next run, projects whose repo is gone are **deleted** (up to `MAX_DELETES_PER_RUN` per run). If you set `GRACE_DAYS` above 0, they are tagged `orphaned=<date>` first and deleted after that many days. Dry run keeps separate state, so going live starts fresh.
 
 ## Logs and monitoring
 

@@ -42,7 +42,7 @@ OK = lambda name="x/y": httpx.Response(200, json={"full_name": name})  # noqa: E
 
 @pytest.fixture
 def cfg(tmp_path):
-    return c.Config(github_token="t", dry_run=False, max_orphan_percent=100, workers=2,
+    return c.Config(github_token="t", dry_run=False, grace_days=14, max_orphan_percent=100, workers=2,
                     state_file=str(tmp_path / "state.json"), audit_file=str(tmp_path / "audit.jsonl"),
                     log_file="", lock_file=str(tmp_path / "lock"))
 
@@ -88,6 +88,19 @@ def test_apply_flags_deletes_and_skips(cfg):
     assert cx.tagged == ["p2"]
     state = c.load_state(cfg.state_file)
     assert set(state) == {"p2"}  # p1,p5 exist; p7 unknown not flagged; p3 deleted
+
+
+def test_no_grace_period_deletes_immediately_without_tagging(cfg):
+    cfg.grace_days = 0
+    cx = FakeCx(PROJECTS)
+    assert c.reconcile(cfg, cx, make_gh(cfg, ROUTES), "t") == c.EXIT_OK
+    assert sorted(cx.deleted) == ["p2", "p3"]  # missing repos go at once; p7 (unknown) is untouched
+    assert cx.tagged == []
+    assert c.load_state(cfg.state_file) == {}
+
+
+def test_default_grace_is_zero():
+    assert c.Config().grace_days == 0
 
 
 def test_dry_run_changes_nothing(cfg):

@@ -30,7 +30,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 EXIT_OK, EXIT_ERROR, EXIT_ABORTED, EXIT_LOCKED = 0, 1, 2, 3
 ORPHAN_TAG = "orphaned"
@@ -76,7 +76,7 @@ class Config:
     gitlab_url: str = ""
     gitlab_token: str = ""
     gitlab_verify: Any = True  # True | False | path to a CA bundle
-    grace_days: int = 14
+    grace_days: int = 0
     dry_run: bool = True
     max_orphan_percent: float = 10.0
     max_deletes_per_run: int = 20
@@ -107,7 +107,7 @@ class Config:
             gitlab_token=_env("GITLAB_TOKEN"),
             gitlab_verify=(False if _env("GITLAB_SSL_VERIFY", "true").lower() == "false"
                            else (_env("GITLAB_CA_BUNDLE") or True)),
-            grace_days=int(_env("GRACE_DAYS", "14")),
+            grace_days=int(_env("GRACE_DAYS", "0")),
             dry_run=not apply and _env("DRY_RUN", "true").lower() != "false",
             max_orphan_percent=float(_env("MAX_ORPHAN_PERCENT", "10")),
             max_deletes_per_run=int(_env("MAX_DELETES_PER_RUN", "20")),
@@ -557,6 +557,7 @@ def reconcile(cfg: Config, projects_api: Any, scms: Any, run_id: str,
 
     now = datetime.now(timezone.utc)
     grace = timedelta(days=cfg.grace_days)
+    tagging = not cfg.dry_run and cfg.grace_days > 0  # with no grace period the project is deleted at once
     deletes = 0
     to_delete: list = []  # (project, repo key, missing_for, first_missing) - deleted concurrently below
     for key in sorted(targets):
@@ -587,7 +588,7 @@ def reconcile(cfg: Config, projects_api: Any, scms: Any, run_id: str,
                     log.warning(kv("FLAGGED: repo not found, starting grace period", project=p.name, id=p.id,
                                    repo=key, grace_days=cfg.grace_days, detail=detail))
                     audit.record("flagged", p.id, p.name, key, detail)
-                    if not cfg.dry_run:
+                    if tagging:
                         try:
                             set_orphan_tag(projects_api, p.id, now.strftime("%Y-%m-%d"))
                             entry["tagged"] = True
@@ -595,7 +596,7 @@ def reconcile(cfg: Config, projects_api: Any, scms: Any, run_id: str,
                             s.tag_failed += 1
                             log.warning(kv("could not tag project (state file still tracks it)",
                                            project=p.name, err=e))
-                elif not entry.get("tagged") and not cfg.dry_run:  # retry a tag that failed earlier
+                elif not entry.get("tagged") and tagging:  # retry a tag that failed earlier
                     try:
                         set_orphan_tag(projects_api, p.id, entry["first_missing"][:10])
                         entry["tagged"] = True
