@@ -53,6 +53,7 @@ sudo chmod +x cxone-orphan-cleaner
 ./cxone-orphan-cleaner --version
 ```
 
+Behind a proxy? Set it for the download commands, e.g. `export https_proxy=http://proxy.example.com:3128`.
 ## 2. Configure
 
 ```bash
