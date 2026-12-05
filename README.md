@@ -52,7 +52,7 @@ sudo chmod +x cxone-orphan-cleaner
 ./cxone-orphan-cleaner --version
 ```
 
-Behind a proxy? Set it for the download commands, e.g. `export https_proxy=http://proxy.example.com:3128`.
+Behind a proxy? Set it first, e.g. `export https_proxy=http://proxy.example.com:3128`, and use `sudo -E curl ...` for the downloads in this guide (plain `sudo` drops the proxy setting and the download fails).
 ## 2. Configure
 
 ```bash
@@ -116,6 +116,23 @@ Leave it running in dry-run for a day or two.
 ## 5. Go live
 
 Set `DRY_RUN=false` in `config.env`. From the next run, projects whose repo is gone are **deleted** (up to `MAX_DELETES_PER_RUN` per run). If you set `GRACE_DAYS` above 0, they are tagged `orphaned=<date>` first and deleted after that many days. Dry run keeps separate state, so going live starts fresh.
+
+## Uninstall
+
+Linux, systemd:
+
+```bash
+sudo systemctl disable --now cxone-orphan-cleaner.timer
+sudo systemctl stop cxone-orphan-cleaner.service        # only needed if a run is active
+sudo rm /etc/systemd/system/cxone-orphan-cleaner.service /etc/systemd/system/cxone-orphan-cleaner.timer
+sudo systemctl daemon-reload
+sudo userdel cxcleaner
+sudo rm -rf /opt/cxone-orphan-cleaner                   # binary, config.env (secrets), logs, state
+```
+
+Keep `/opt/cxone-orphan-cleaner/logs/audit.jsonl` somewhere safe first if you need the record of what was deleted. Uninstalling does not restore anything: tags already added to CxOne projects (`orphaned=<date>`) stay until you remove them, and deleted projects stay deleted.
+
+Cron: remove the line with `crontab -e`, then delete the folder as above.
 
 ## Logs and monitoring
 
